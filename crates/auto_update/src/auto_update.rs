@@ -118,6 +118,12 @@ pub struct AssetQuery<'a> {
     is_staff: Option<bool>,
 }
 
+/// Base URL of the zedkode update feed. The app updater fetches a static
+/// [`ReleaseAsset`] JSON document at `{base}/{os}-{arch}` for its platform;
+/// query parameters are irrelevant because the feed is a plain static file.
+const UPDATE_FEED_BASE_URL: &str =
+    "https://raw.githubusercontent.com/abdulkholiqhasan/zedkode/main/feed";
+
 #[derive(Clone, Debug)]
 pub enum AutoUpdateStatus {
     Idle,
@@ -703,18 +709,27 @@ impl AutoUpdater {
         };
         let http_client = client.http_client();
 
-        let path = format!("/releases/{}/{}/asset", release_channel.dev_name(), version,);
-        let url = http_client.build_zed_cloud_url_with_query(
-            &path,
-            AssetQuery {
-                os,
-                arch,
-                asset,
-                metrics_id: metrics_id.as_deref(),
-                system_id: system_id.as_deref(),
-                is_staff,
-            },
-        )?;
+        let url = if asset == "zed" {
+            // zedkode: point the app updater at our own static per-platform feed
+            // instead of Zed's cloud API. The feed ignores version/query params
+            // and always describes the latest build for `{os}-{arch}`.
+            format!("{UPDATE_FEED_BASE_URL}/{os}-{arch}")
+        } else {
+            let path = format!("/releases/{}/{}/asset", release_channel.dev_name(), version,);
+            http_client
+                .build_zed_cloud_url_with_query(
+                    &path,
+                    AssetQuery {
+                        os,
+                        arch,
+                        asset,
+                        metrics_id: metrics_id.as_deref(),
+                        system_id: system_id.as_deref(),
+                        is_staff,
+                    },
+                )?
+                .to_string()
+        };
 
         let mut response = http_client
             .get(url.as_str(), Default::default(), true)
@@ -957,13 +972,31 @@ impl AutoUpdater {
     }
 
     fn check_if_fetched_version_is_newer_non_nightly(
-        mut installed_version: Version,
+        installed_version: Version,
         fetched_version: Version,
     ) -> Option<Version> {
-        // For non-nightly releases, ignore build and pre-release fields as they're not provided by our endpoints right now.
-        installed_version.pre = semver::Prerelease::EMPTY;
-        installed_version.build = semver::BuildMetadata::EMPTY;
-        (fetched_version > installed_version).then_some(fetched_version)
+        // zedkode: compare the release number first, ignoring prerelease/build.
+        let mut installed_base = installed_version.clone();
+        installed_base.pre = semver::Prerelease::EMPTY;
+        installed_base.build = semver::BuildMetadata::EMPTY;
+        let mut fetched_base = fetched_version.clone();
+        fetched_base.pre = semver::Prerelease::EMPTY;
+        fetched_base.build = semver::BuildMetadata::EMPTY;
+
+        if fetched_base != installed_base {
+            return (fetched_base > installed_base).then_some(fetched_version);
+        }
+
+        // Same upstream base: the zedkode feed appends a `-layout.N`
+        // prerelease, so a rebuild outranks both the bare upstream version
+        // (the first layout build) and an older `-layout.N`.
+        if fetched_version.pre.is_empty() {
+            return None;
+        }
+        if installed_version.pre.is_empty() {
+            return Some(fetched_version);
+        }
+        (fetched_version.pre > installed_version.pre).then_some(fetched_version)
     }
 
     pub fn set_should_show_update_notification(
@@ -1418,7 +1451,10 @@ mod tests {
                 let release_available = release_available.load(atomic::Ordering::Relaxed);
                 let dmg_rx = dmg_rx.clone();
                 async move {
-                if req.uri().path() == "/releases/stable/latest/asset" {
+                // The zedkode updater points at a static feed on raw.githubusercontent.com;
+                // the original Zed cloud path is still matched for the remote-server asset.
+                let is_update_feed = req.uri().host() == Some("raw.githubusercontent.com");
+                if req.uri().path() == "/releases/stable/latest/asset" || is_update_feed {
                     if release_available {
                         return Ok(Response::builder().status(200).body(
                             r#"{"version":"0.100.1","url":"https://test.example/new-download"}"#.into()
@@ -1653,6 +1689,86 @@ mod tests {
         );
 
         assert_eq!(newer_version.unwrap(), Some(fetched_version));
+    }
+
+    #[test]
+    fn test_stable_detects_layout_rebuild_on_same_base() {
+        let installed_version = "1.34.0-layout.1"
+            .parse::<semver::Version>()
+            .unwrap();
+        let fetched_version = "1.34.0-layout.2"
+            .parse::<semver::Version>()
+            .unwrap();
+
+        let newer_version = AutoUpdater::check_if_fetched_version_is_newer(
+            ReleaseChannel::Stable,
+            Ok(None),
+            installed_version,
+            fetched_version.to_string(),
+            AutoUpdateStatus::Idle,
+        );
+
+        assert_eq!(newer_version.unwrap(), Some(fetched_version));
+    }
+
+    #[test]
+    fn test_stable_detects_first_layout_build_over_bare_upstream_version() {
+        let installed_version = "1.34.0+stable.123.abcdef"
+            .parse::<semver::Version>()
+            .unwrap();
+        let fetched_version = "1.34.0-layout.1"
+            .parse::<semver::Version>()
+            .unwrap();
+
+        let newer_version = AutoUpdater::check_if_fetched_version_is_newer(
+            ReleaseChannel::Stable,
+            Ok(None),
+            installed_version,
+            fetched_version.to_string(),
+            AutoUpdateStatus::Idle,
+        );
+
+        assert_eq!(newer_version.unwrap(), Some(fetched_version));
+    }
+
+    #[test]
+    fn test_stable_detects_upstream_base_bump_over_layout_suffix() {
+        let installed_version = "1.34.0-layout.9"
+            .parse::<semver::Version>()
+            .unwrap();
+        let fetched_version = "1.35.0-layout.1"
+            .parse::<semver::Version>()
+            .unwrap();
+
+        let newer_version = AutoUpdater::check_if_fetched_version_is_newer(
+            ReleaseChannel::Stable,
+            Ok(None),
+            installed_version,
+            fetched_version.to_string(),
+            AutoUpdateStatus::Idle,
+        );
+
+        assert_eq!(newer_version.unwrap(), Some(fetched_version));
+    }
+
+    #[test]
+    fn test_stable_ignores_older_layout_rebuild() {
+        let installed_version = "1.34.0-layout.5"
+            .parse::<semver::Version>()
+            .unwrap();
+        let fetched_version = "1.34.0-layout.4"
+            .parse::<semver::Version>()
+            .unwrap();
+
+        let newer_version = AutoUpdater::check_if_fetched_version_is_newer(
+            ReleaseChannel::Stable,
+            Ok(None),
+            installed_version,
+            fetched_version.to_string(),
+            AutoUpdateStatus::Idle,
+        );
+
+        assert_eq!(newer_version.unwrap(), None);
     }
 
     #[test]
