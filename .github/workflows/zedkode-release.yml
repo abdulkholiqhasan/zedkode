@@ -1,0 +1,90 @@
+name: zedkode-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, e.g. 1.34.0-layout.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Keep the release binary small enough for the runner's disk.
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  build-macos:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Print toolchain
+        run: |
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          rustc --version || true
+
+      - name: Set release channel
+        run: echo "stable" > RELEASE_CHANNEL
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: zedkode-release
+
+      - name: Download wasi-sdk
+        run: ./script/download-wasi-sdk
+
+      - name: Bundle macOS
+        run: ./script/bundle-mac aarch64-apple-darwin
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zed-aarch64.dmg
+          path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+          if-no-files-found: error
+
+  release:
+    needs: build-macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download DMG
+        uses: actions/download-artifact@v4
+        with:
+          name: Zed-aarch64.dmg
+          path: dist
+
+      - name: Publish release and update feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          asset="dist/Zed-aarch64.dmg"
+          feed_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Zed-aarch64.dmg"
+
+          gh release create "v${VERSION}" "$asset" \
+            --title "zedkode v${VERSION}" \
+            --notes "zedkode build of upstream Zed with VS Code layout patches."
+
+          printf '{"version":"%s","url":"%s"}\n' "$VERSION" "$feed_url" > feed/macos-aarch64
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add feed/macos-aarch64
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update macOS update feed for ${VERSION}"
+            git push
+          fi
