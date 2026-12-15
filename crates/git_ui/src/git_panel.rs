@@ -169,6 +169,8 @@ actions!(
         ActivateChangesTab,
         /// Activates the History tab.
         ActivateHistoryTab,
+        /// Activates the Graph tab.
+        ActivateGraphTab,
         /// Shows the files changed on the current branch since its base branch.
         ShowBranchChanges,
         /// Shows the uncommitted changes.
@@ -648,6 +650,7 @@ struct SerializedCommitMessage {
 enum GitPanelTab {
     Changes,
     History,
+    Graph,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -1356,6 +1359,7 @@ pub struct GitPanel {
     bulk_staging: Option<BulkStaging>,
     stash_entries: GitStash,
     active_tab: GitPanelTab,
+    graph_tab: Option<(RepositoryId, Entity<crate::git_graph::GitGraph>)>,
     commit_history_scroll_handle: UniformListScrollHandle,
     commit_history: CommitHistory,
     focused_history_entry: Option<usize>,
@@ -1806,6 +1810,7 @@ impl GitPanel {
                 bulk_staging: None,
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
+                graph_tab: None,
                 commit_history_scroll_handle: UniformListScrollHandle::new(),
                 commit_history: CommitHistory::Loading,
                 focused_history_entry: None,
@@ -2458,6 +2463,7 @@ impl GitPanel {
         match tab {
             GitPanelTab::Changes => dispatch_context.add("ChangesList"),
             GitPanelTab::History => dispatch_context.add("HistoryList"),
+            GitPanelTab::Graph => dispatch_context.add("GraphList"),
         }
         dispatch_context
     }
@@ -5938,6 +5944,9 @@ impl GitPanel {
         if active_repository_changed {
             self.update_active_history_sha(cx);
             self.reset_branch_state(window, cx);
+            if self.active_tab == GitPanelTab::Graph {
+                self.ensure_graph_tab(window, cx);
+            }
         }
         self.reopen_commit_buffer(window, cx);
         self.preload_commit_history(cx);
@@ -6094,6 +6103,9 @@ impl GitPanel {
             self.reset_git_access();
             self.clear_marks();
             self.reset_branch_state(window, cx);
+            if self.active_tab == GitPanelTab::Graph {
+                self.ensure_graph_tab(window, cx);
+            }
         }
         self.sync_branch_list(window, cx);
         self.entries.clear();
@@ -7954,11 +7966,24 @@ impl GitPanel {
             )
             .child(tab(
                 ElementId::Name("history-tab".into()),
-                active_tab != GitPanelTab::Changes,
+                active_tab == GitPanelTab::History,
                 false,
                 "History".into(),
                 GitPanelTab::History,
                 ActivateHistoryTab.boxed_clone(),
+            ))
+            .child(
+                Divider::vertical()
+                    .color(ui::DividerColor::BorderFaded)
+                    .h_full(),
+            )
+            .child(tab(
+                ElementId::Name("graph-tab".into()),
+                active_tab == GitPanelTab::Graph,
+                false,
+                "Graph".into(),
+                GitPanelTab::Graph,
+                ActivateGraphTab.boxed_clone(),
             ))
     }
 
@@ -8142,6 +8167,15 @@ impl GitPanel {
         self.set_active_tab(GitPanelTab::History, window, cx);
     }
 
+    fn activate_graph_tab(
+        &mut self,
+        _: &ActivateGraphTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_active_tab(GitPanelTab::Graph, window, cx);
+    }
+
     fn set_active_tab(&mut self, tab: GitPanelTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == tab {
             return;
@@ -8157,8 +8191,41 @@ impl GitPanel {
                 self.set_commit_history(CommitHistory::Loading, cx);
                 self._repo_subscriptions.clear();
             }
+            GitPanelTab::Graph => {
+                self.ensure_graph_tab(window, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// Creates the [`crate::git_graph::GitGraph`] shown in the Graph tab, reusing
+    /// the existing entity as long as it belongs to the active repository.
+    fn ensure_graph_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_repository) = self.active_repository.clone() else {
+            self.graph_tab = None;
+            return;
+        };
+        let repo_id = active_repository.read(cx).id;
+        if matches!(&self.graph_tab, Some((cached_id, _)) if *cached_id == repo_id) {
+            return;
+        }
+        let Some(log_source) = Self::commit_history_log_source(&active_repository, cx) else {
+            self.graph_tab = None;
+            return;
+        };
+        let workspace = self.workspace.clone();
+        let git_store = self.project.read(cx).git_store().clone();
+        let graph = cx.new(|cx| {
+            crate::git_graph::GitGraph::new(
+                repo_id,
+                git_store,
+                workspace,
+                Some(log_source),
+                window,
+                cx,
+            )
+        });
+        self.graph_tab = Some((repo_id, graph));
     }
 
     fn preload_commit_history(&mut self, cx: &mut Context<Self>) {
@@ -10289,6 +10356,7 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::reset_font_size))
             .on_action(cx.listener(Self::activate_changes_tab))
             .on_action(cx.listener(Self::activate_history_tab))
+            .on_action(cx.listener(Self::activate_graph_tab))
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().colors().panel_background)
@@ -10332,6 +10400,12 @@ impl Render for GitPanel {
                                 this.children(self.render_previous_commit(window, cx))
                             }),
                         GitPanelTab::History => this.child(self.render_history_tab(window, cx)),
+                        GitPanelTab::Graph => match &self.graph_tab {
+                            Some((_, graph)) => this.child(graph.clone()),
+                            None => this.child(Self::render_history_placeholder(
+                                "No repository found",
+                            )),
+                        },
                     })
                     .into_any_element(),
             )
