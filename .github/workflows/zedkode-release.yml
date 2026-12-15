@@ -70,21 +70,28 @@ jobs:
       - name: Publish release and update feed
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
+          RAW_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          # Strip any whitespace and validate the tag before touching the API.
+          version="$(printf '%s' "$RAW_VERSION" | tr -d '[:space:]')"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]*$'; then
+            echo "Invalid version input: '$RAW_VERSION'"
+            exit 1
+          fi
+          tag="v${version}"
           asset="dist/Zed-aarch64.dmg"
-          feed_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Zed-aarch64.dmg"
+          feed_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/Zed-aarch64.dmg"
 
-          gh release create "v${VERSION}" "$asset" \
-            --title "zedkode v${VERSION}" \
+          gh release create "$tag" "$asset" \
+            --title "zedkode ${tag}" \
             --notes "zedkode build of upstream Zed with VS Code layout patches."
 
-          printf '{"version":"%s","url":"%s"}\n' "$VERSION" "$feed_url" > feed/macos-aarch64
+          printf '{"version":"%s","url":"%s"}\n' "$version" "$feed_url" > feed/macos-aarch64
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add feed/macos-aarch64
           if ! git diff --cached --quiet; then
-            git commit -m "chore: update macOS update feed for ${VERSION}"
+            git commit -m "chore: update macOS update feed for ${tag}"
             git push
           fi
